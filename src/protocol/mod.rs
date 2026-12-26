@@ -1,0 +1,371 @@
+mod http;
+use crate::rules::{
+    Audit,
+    Side::{self, Client, Server},
+    VERSIONS,
+};
+use anyhow::{Context, Result, bail, ensure};
+use serde_json::{Value, json};
+use std::{
+    io::{self, BufRead, BufReader, Read, Write},
+    process::{Child, ChildStdin, Command, Stdio},
+    sync::mpsc::{self, Receiver, SyncSender},
+    thread,
+    time::{Duration, Instant},
+};
+
+const TIMEOUT: Duration = Duration::from_secs(10);
+
+struct Process {
+    child: Child,
+    input: Option<ChildStdin>,
+}
+impl Process {
+    fn spawn(cmd: Vec<String>, tx: SyncSender<Event>, side: Side) -> Result<Self> {
+        let mut child = Command::new(&cmd[0])
+            .args(&cmd[1..])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()?;
+        reader(child.stdout.take().unwrap(), side, tx);
+        Ok(Self {
+            input: child.stdin.take(),
+            child,
+        })
+    }
+    fn write(&mut self, bytes: &[u8]) -> Result<()> {
+        let input = self.input.as_mut().context("stdin closed")?;
+        input.write_all(bytes)?;
+        input.flush()?;
+        Ok(())
+    }
+    fn close(&mut self) -> Result<()> {
+        self.input.take();
+        let start = Instant::now();
+        while start.elapsed() < TIMEOUT {
+            if let Some(status) = self.child.try_wait()? {
+                ensure!(status.success(), "peer exited with {status}");
+                return Ok(());
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        bail!("peer did not exit after EOF")
+    }
+}
+impl Drop for Process {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+type Event = (Side, io::Result<Vec<u8>>);
+fn reader(input: impl Read + Send + 'static, side: Side, tx: SyncSender<Event>) {
+    thread::spawn(move || {
+        let mut input = BufReader::new(input);
+        loop {
+            let mut bytes = Vec::new();
+            let result = input.read_until(b'\n', &mut bytes);
+            let done = !matches!(result, Ok(1..));
+            if tx.send((side, result.map(|_| bytes))).is_err() || done {
+                break;
+            }
+        }
+    });
+}
+fn parse(a: &mut Audit, side: Side, bytes: &[u8]) -> Result<Value> {
+    if !bytes.ends_with(b"\n") {
+        a.report
+            .error("MCP001", "stdio", "missing newline delimiter");
+    }
+    let v = serde_json::from_slice(bytes)?;
+    a.observe(side, &v);
+    Ok(v)
+}
+fn send(child: &mut Process, a: &mut Audit, side: Side, v: &Value) -> Result<()> {
+    a.observe(side, v);
+    child.write(format!("{v}\n").as_bytes())
+}
+
+pub fn proxy(a: &mut Audit, cmd: Vec<String>) -> Result<()> {
+    let (tx, rx) = mpsc::sync_channel(64);
+    let mut child = Process::spawn(cmd, tx.clone(), Server)?;
+    reader(io::stdin(), Client, tx);
+    let mut output = io::stdout().lock();
+    loop {
+        let (side, bytes) = if child.input.is_some() {
+            rx.recv()?
+        } else {
+            rx.recv_timeout(TIMEOUT)?
+        };
+        let bytes = bytes?;
+        if bytes.is_empty() {
+            if side == Server {
+                break;
+            }
+            child.input.take();
+            continue;
+        }
+        match side {
+            Client => child.write(&bytes)?,
+            Server => {
+                output.write_all(&bytes)?;
+                output.flush()?;
+            }
+        }
+        if let Err(e) = parse(a, side, &bytes) {
+            a.report.error("MCP001", "stdio", e.to_string());
+        }
+    }
+    child.close()
+}
+
+fn request(id: u64, method: &str, params: Value) -> Value {
+    json!({"jsonrpc":"2.0","id":id,"method":method,"params":params})
+}
+fn reply(id: &Value, result: Value) -> Value {
+    json!({"jsonrpc":"2.0","id":id,"result":result})
+}
+
+fn answer(msg: &Value) -> Value {
+    if msg["method"] == "ping" {
+        reply(&msg["id"], json!({}))
+    } else {
+        rpc_error(&msg["id"], -32601, "Method not found")
+    }
+}
+
+enum Peer {
+    Http(http::Http),
+    Stdio(Process, Receiver<Event>),
+}
+impl Peer {
+    fn exchange(&mut self, a: &mut Audit, v: Value) -> Result<Value> {
+        match self {
+            Self::Http(http) => {
+                a.observe(Client, &v);
+                http.send(a, &v)
+            }
+            Self::Stdio(child, rx) => {
+                send(child, a, Client, &v)?;
+                if v.get("id").is_none() {
+                    return Ok(Value::Null);
+                }
+                let deadline = Instant::now() + TIMEOUT;
+                loop {
+                    let (_, bytes) =
+                        rx.recv_timeout(deadline.saturating_duration_since(Instant::now()))?;
+                    let bytes = bytes?;
+                    ensure!(!bytes.is_empty(), "server closed stdout before replying");
+                    let msg = parse(a, Server, &bytes)?;
+                    if msg.get("method").is_none() {
+                        ensure!(msg["id"] == v["id"], "wrong response id");
+                        return Ok(msg);
+                    }
+                    if msg.get("id").is_some() {
+                        let response = answer(&msg);
+                        send(child, a, Client, &response)?;
+                    }
+                }
+            }
+        }
+    }
+}
+
+pub fn server(a: &mut Audit, url: Option<String>, cmd: Vec<String>) -> Result<()> {
+    let mut peer = if let Some(url) = url {
+        Peer::Http(http::Http::new(url)?)
+    } else {
+        let (tx, rx) = mpsc::sync_channel(64);
+        Peer::Stdio(Process::spawn(cmd, tx, Server)?, rx)
+    };
+    let result = probe(a, &mut peer);
+    let shutdown = match peer {
+        Peer::Http(http) => http.close(a),
+        Peer::Stdio(mut child, rx) => {
+            child.input.take();
+            while let Ok((_, bytes)) = rx.recv_timeout(TIMEOUT) {
+                let bytes = bytes?;
+                if bytes.is_empty() {
+                    break;
+                }
+                parse(a, Server, &bytes)?;
+            }
+            child.close()
+        }
+    };
+    result.and(shutdown)
+}
+
+fn identity() -> Value {
+    json!({"name":crate::CRATE_NAME,"version":env!("CARGO_PKG_VERSION")})
+}
+fn probe(a: &mut Audit, peer: &mut Peer) -> Result<()> {
+    peer.exchange(
+        a,
+        request(
+            1,
+            "initialize",
+            json!({"protocolVersion":VERSIONS[0],"capabilities":{},"clientInfo":identity()}),
+        ),
+    )?;
+    ensure!(
+        VERSIONS.contains(&a.version.as_str()),
+        "protocol negotiation failed"
+    );
+    peer.exchange(
+        a,
+        json!({"jsonrpc":"2.0","method":"notifications/initialized"}),
+    )?;
+    let mut id = 1;
+    for cap in ["tools", "resources", "prompts"] {
+        if !a.caps[cap].is_object() {
+            continue;
+        }
+        let method = format!("{cap}/list");
+        let mut params = json!({});
+        let mut seen = std::collections::HashSet::new();
+        for page in 1..=100 {
+            id += 1;
+            let msg = peer.exchange(a, request(id, &method, params))?;
+            if msg.get("error").is_some() {
+                a.report
+                    .error("MCP020", &method, "advertised list request failed");
+                break;
+            }
+            let Some(cursor) = msg["result"].get("nextCursor") else {
+                break;
+            };
+            if !cursor.is_string() || !seen.insert(cursor.clone()) {
+                break;
+            }
+            if page == 100 {
+                bail!("{method} exceeded 100 pages");
+            }
+            params = json!({"cursor":cursor});
+        }
+    }
+    let method = if a.caps["tools"].is_object() {
+        "tools/call"
+    } else if a.caps["resources"].is_object() {
+        "resources/read"
+    } else if a.caps["prompts"].is_object() {
+        "prompts/get"
+    } else {
+        return Ok(());
+    };
+    let msg = peer.exchange(a, request(id + 1, method, json!({})))?;
+    if msg["error"]["code"] != -32602 {
+        a.report.error(
+            "MCP022",
+            method,
+            "expected -32602 for missing required parameters",
+        );
+    }
+    Ok(())
+}
+
+fn rpc_error(id: &Value, code: i32, message: &str) -> Value {
+    json!({"jsonrpc":"2.0","id":id,"error":{"code":code,"message":message}})
+}
+
+fn fixture_tool(name: &str) -> Value {
+    json!({"name":name,"description":"Call with no arguments to exercise error handling",
+        "inputSchema":{"type":"object","properties":{},"additionalProperties":false}})
+}
+
+pub fn client(a: &mut Audit, cmd: Vec<String>) -> Result<()> {
+    let (tx, rx) = mpsc::sync_channel(64);
+    let mut child = Process::spawn(cmd, tx, Client)?;
+    let mut listed = false;
+    let mut paged = false;
+    let mut tool_error = false;
+    let mut standard_error = false;
+    loop {
+        let (_, bytes) = rx.recv_timeout(TIMEOUT)?;
+        let bytes = bytes?;
+        if bytes.is_empty() {
+            break;
+        }
+        let msg = parse(a, Client, &bytes)?;
+        let method = msg["method"].as_str().unwrap_or_default();
+        if method == "notifications/initialized" {
+            send(
+                &mut child,
+                a,
+                Server,
+                &json!({"jsonrpc":"2.0","method":"notifications/touchstone/unknown","params":{}}),
+            )?;
+            continue;
+        }
+        let Some(id) = msg.get("id") else {
+            continue;
+        };
+        let p = &msg["params"];
+        let response = match method {
+            "initialize" => {
+                let version = p["protocolVersion"]
+                    .as_str()
+                    .filter(|v| VERSIONS.contains(v))
+                    .unwrap_or(VERSIONS[0]);
+                reply(
+                    id,
+                    json!({"serverInfo":identity(),"protocolVersion":version,"capabilities":{"tools":{}}}),
+                )
+            }
+            "ping" => reply(id, json!({})),
+            "tools/list" if p.get("cursor").is_none() => {
+                listed = true;
+                reply(
+                    id,
+                    json!({"tools":[fixture_tool("fail")],"nextCursor":"page-2"}),
+                )
+            }
+            "tools/list" if listed && p["cursor"] == "page-2" => {
+                paged = true;
+                reply(id, json!({"tools":[fixture_tool("rpc_error")]}))
+            }
+            "tools/list" => {
+                a.report.error("MCP021", "tools/list", "unexpected cursor");
+                rpc_error(id, -32602, "Invalid cursor")
+            }
+            "tools/call" if listed && p["name"] == "fail" => {
+                tool_error = true;
+                reply(
+                    id,
+                    json!({"isError":true,"content":[{"type":"text","text":"Intentional tool failure"}]}),
+                )
+            }
+            "tools/call" => {
+                if paged && p["name"] == "rpc_error" {
+                    standard_error = true;
+                } else {
+                    a.report
+                        .error("MCP050", "tools/call", "use a listed tool name");
+                }
+                rpc_error(id, -32602, "Invalid params")
+            }
+            _ => rpc_error(id, -32601, "Method not found"),
+        };
+        send(&mut child, a, Server, &response)?;
+        if paged && tool_error && standard_error {
+            child.input.take();
+            while let Ok((_, bytes)) = rx.recv_timeout(TIMEOUT) {
+                let bytes = bytes?;
+                if bytes.is_empty() {
+                    break;
+                }
+                parse(a, Client, &bytes)?;
+            }
+            break;
+        }
+    }
+    if !(paged && tool_error && standard_error) {
+        a.report.error(
+            "MCP050",
+            "client",
+            "follow page-2 and call fail and rpc_error",
+        );
+    }
+    child.close()
+}
