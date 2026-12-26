@@ -35,4 +35,13 @@ jobs:
           persist-credentials: false
       - uses: cachix/install-nix-action@v32.1.1
       - run: nix develop --command make check
+
+  nix-build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+      - uses: cachix/install-nix-action@v32.1.1
       - run: nix build --no-link

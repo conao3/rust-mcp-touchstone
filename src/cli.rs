@@ -6,7 +6,11 @@ use crate::{
 };
 use anyhow::Result;
 use clap::{Parser, Subcommand};
-use std::{fs, path::PathBuf};
+use std::{
+    fs,
+    io::{self, Write},
+    path::PathBuf,
+};
 
 #[derive(Parser)]
 #[command(version, about)]
@@ -86,9 +90,9 @@ pub fn run() -> Result<bool> {
     if let Some(path) = file {
         fs::write(path, output)?;
     } else if proxy {
-        eprintln!("{output}");
+        writeln!(io::stderr(), "{output}")?;
     } else {
-        println!("{output}");
+        writeln!(io::stdout(), "{output}")?;
     }
     Ok(audit.report.errors == 0)
 }

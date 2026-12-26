@@ -8,17 +8,22 @@ use anyhow::{Context, Result, bail, ensure};
 use serde_json::{Value, json};
 use std::{
     io::{self, BufRead, BufReader, Read, Write},
+    mem,
     process::{Child, ChildStdin, Command, Stdio},
-    sync::mpsc::{self, Receiver, SyncSender},
+    sync::{
+        Arc, Mutex,
+        mpsc::{self, Receiver, SyncSender},
+    },
     thread,
     time::{Duration, Instant},
 };
 
 const TIMEOUT: Duration = Duration::from_secs(10);
 
+type Input = Arc<Mutex<Option<ChildStdin>>>;
 struct Process {
     child: Child,
-    input: Option<ChildStdin>,
+    input: Input,
 }
 impl Process {
     fn spawn(cmd: Vec<String>, tx: SyncSender<Event>, side: Side) -> Result<Self> {
@@ -29,20 +34,20 @@ impl Process {
             .spawn()?;
         reader(child.stdout.take().unwrap(), side, tx);
         Ok(Self {
-            input: child.stdin.take(),
+            input: Arc::new(Mutex::new(child.stdin.take())),
             child,
         })
     }
     fn write(&mut self, bytes: &[u8]) -> Result<()> {
-        let input = self.input.as_mut().context("stdin closed")?;
-        input.write_all(bytes)?;
-        input.flush()?;
-        Ok(())
+        Ok(write(&self.input, bytes)?)
     }
     fn close(&mut self) -> Result<()> {
-        self.input.take();
         let start = Instant::now();
         while start.elapsed() < TIMEOUT {
+            // A forwarder blocked in a write holds the lock until the peer reads or exits.
+            if let Ok(mut input) = self.input.try_lock() {
+                input.take();
+            }
             if let Some(status) = self.child.try_wait()? {
                 ensure!(status.success(), "peer exited with {status}");
                 return Ok(());
@@ -59,6 +64,13 @@ impl Drop for Process {
     }
 }
 
+fn write(input: &Input, bytes: &[u8]) -> io::Result<()> {
+    let mut input = input.lock().unwrap();
+    let input = input.as_mut().ok_or(io::ErrorKind::BrokenPipe)?;
+    input.write_all(bytes)?;
+    input.flush()
+}
+
 type Event = (Side, io::Result<Vec<u8>>);
 fn reader(input: impl Read + Send + 'static, side: Side, tx: SyncSender<Event>) {
     thread::spawn(move || {
@@ -72,6 +84,23 @@ fn reader(input: impl Read + Send + 'static, side: Side, tx: SyncSender<Event>) 
             }
         }
     });
+}
+/// Receives the next event, or `None` once the deadline passes even if events are queued.
+fn recv_before(rx: &Receiver<Event>, deadline: Instant) -> Option<Event> {
+    let left = deadline.checked_duration_since(Instant::now())?;
+    rx.recv_timeout(left).ok()
+}
+fn shutdown(a: &mut Audit, side: Side, mut child: Process, rx: &Receiver<Event>) -> Result<()> {
+    child.input.lock().unwrap().take();
+    let deadline = Instant::now() + TIMEOUT;
+    while let Some((_, bytes)) = recv_before(rx, deadline) {
+        let bytes = bytes?;
+        if bytes.is_empty() {
+            break;
+        }
+        parse(a, side, &bytes)?;
+    }
+    child.close()
 }
 fn parse(a: &mut Audit, side: Side, bytes: &[u8]) -> Result<Value> {
     if !bytes.ends_with(b"\n") {
@@ -87,36 +116,74 @@ fn send(child: &mut Process, a: &mut Audit, side: Side, v: &Value) -> Result<()>
     child.write(format!("{v}\n").as_bytes())
 }
 
-pub fn proxy(a: &mut Audit, cmd: Vec<String>) -> Result<()> {
-    let (tx, rx) = mpsc::sync_channel(64);
-    let mut child = Process::spawn(cmd, tx.clone(), Server)?;
-    reader(io::stdin(), Client, tx);
-    let mut output = io::stdout().lock();
-    loop {
-        let (side, bytes) = if child.input.is_some() {
-            rx.recv()?
-        } else {
-            rx.recv_timeout(TIMEOUT)?
-        };
-        let bytes = bytes?;
-        if bytes.is_empty() {
-            if side == Server {
-                break;
+/// Audits a frame. Call before relaying it, so that any reply is audited later.
+fn inspect(a: &Mutex<Audit>, side: Side, bytes: &[u8]) {
+    let a = &mut *a.lock().unwrap();
+    if let Err(e) = parse(a, side, bytes) {
+        a.report.error("MCP001", "stdio", e.to_string());
+    }
+}
+
+/// Relays client frames, then sends one event: empty on EOF, or the error that stopped it.
+fn forward(a: Arc<Mutex<Audit>>, server: Input, tx: SyncSender<Event>) {
+    thread::spawn(move || {
+        let mut client = BufReader::new(io::stdin());
+        let end = loop {
+            let mut bytes = Vec::new();
+            match client.read_until(b'\n', &mut bytes) {
+                Ok(1..) => {}
+                result => break result.map(|_| bytes),
             }
-            child.input.take();
-            continue;
+            inspect(&a, Client, &bytes);
+            if let Err(e) = write(&server, &bytes) {
+                break Err(e);
+            }
+        };
+        server.lock().unwrap().take();
+        let failed = end.is_err();
+        if tx.send((Client, end)).is_ok() && failed {
+            // Keep the client from blocking on its stdout while server output drains.
+            let _ = io::copy(&mut client, &mut io::sink());
         }
-        match side {
-            Client => child.write(&bytes)?,
-            Server => {
+    });
+}
+
+fn relay(a: &Mutex<Audit>, rx: &Receiver<Event>) -> Result<()> {
+    let mut output = io::stdout().lock();
+    let mut eof = false;
+    let mut failure = None;
+    loop {
+        let event = match &failure {
+            Some((deadline, _)) => recv_before(rx, *deadline),
+            None if eof => Some(rx.recv_timeout(TIMEOUT)?),
+            None => Some(rx.recv()?),
+        };
+        match event {
+            None => break,
+            Some((Client, Ok(_))) => eof = true,
+            Some((Client, Err(e))) => failure = Some((Instant::now() + TIMEOUT, e)),
+            Some((Server, bytes)) => {
+                let bytes = bytes?;
+                if bytes.is_empty() {
+                    break;
+                }
+                inspect(a, Server, &bytes);
                 output.write_all(&bytes)?;
                 output.flush()?;
             }
         }
-        if let Err(e) = parse(a, side, &bytes) {
-            a.report.error("MCP001", "stdio", e.to_string());
-        }
     }
+    failure.map_or(Ok(()), |(_, e)| Err(e.into()))
+}
+
+pub fn proxy(a: &mut Audit, cmd: Vec<String>) -> Result<()> {
+    let (tx, rx) = mpsc::sync_channel(64);
+    let mut child = Process::spawn(cmd, tx.clone(), Server)?;
+    let shared = Arc::new(Mutex::new(mem::take(a)));
+    forward(shared.clone(), child.input.clone(), tx);
+    let result = relay(&shared, &rx);
+    *a = mem::take(&mut *shared.lock().unwrap());
+    result?;
     child.close()
 }
 
@@ -182,17 +249,7 @@ pub fn server(a: &mut Audit, url: Option<String>, cmd: Vec<String>) -> Result<()
     let result = probe(a, &mut peer);
     let shutdown = match peer {
         Peer::Http(http) => http.close(a),
-        Peer::Stdio(mut child, rx) => {
-            child.input.take();
-            while let Ok((_, bytes)) = rx.recv_timeout(TIMEOUT) {
-                let bytes = bytes?;
-                if bytes.is_empty() {
-                    break;
-                }
-                parse(a, Server, &bytes)?;
-            }
-            child.close()
-        }
+        Peer::Stdio(child, rx) => shutdown(a, Server, child, &rx),
     };
     result.and(shutdown)
 }
@@ -349,23 +406,29 @@ pub fn client(a: &mut Audit, cmd: Vec<String>) -> Result<()> {
         };
         send(&mut child, a, Server, &response)?;
         if paged && tool_error && standard_error {
-            child.input.take();
-            while let Ok((_, bytes)) = rx.recv_timeout(TIMEOUT) {
-                let bytes = bytes?;
-                if bytes.is_empty() {
-                    break;
-                }
-                parse(a, Client, &bytes)?;
-            }
-            break;
+            return shutdown(a, Client, child, &rx);
         }
     }
-    if !(paged && tool_error && standard_error) {
-        a.report.error(
-            "MCP050",
-            "client",
-            "follow page-2 and call fail and rpc_error",
-        );
-    }
+    a.report.error(
+        "MCP050",
+        "client",
+        "follow page-2 and call fail and rpc_error",
+    );
     child.close()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn expired_deadline_ignores_queued_events() {
+        let (tx, rx) = mpsc::sync_channel(2);
+        tx.send((Server, Ok(b"first".to_vec()))).unwrap();
+        tx.send((Server, Ok(b"second".to_vec()))).unwrap();
+        assert!(recv_before(&rx, Instant::now() + TIMEOUT).is_some());
+        let expired = Instant::now();
+        thread::sleep(Duration::from_millis(1));
+        assert!(recv_before(&rx, expired).is_none());
+    }
 }

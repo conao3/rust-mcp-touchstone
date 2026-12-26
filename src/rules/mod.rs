@@ -31,6 +31,7 @@ enum State {
 }
 
 struct Pending {
+    frame: usize,
     method: String,
     token: Option<Value>,
     progress: Option<f64>,
@@ -44,6 +45,7 @@ pub struct Audit {
     pub report: Report,
     pub version: String,
     pub caps: Value,
+    client_caps: Value,
     state: State,
     pending: HashMap<(Side, Value), Pending>,
     used: HashSet<(Side, Value)>,
@@ -53,6 +55,10 @@ pub struct Audit {
 
 fn id(v: &Value) -> bool {
     v.is_string() || v.is_i64() || v.is_u64()
+}
+/// Accepts codes defined by JSON-RPC and any code outside its reserved range.
+fn error_code(code: i64) -> bool {
+    !(-32768..=-32000).contains(&code) || matches!(code, -32700 | -32603..=-32600 | -32099..=-32000)
 }
 fn info(v: &Value) -> bool {
     v["name"].is_string() && v["version"].is_string()
@@ -73,14 +79,14 @@ impl Audit {
             self.report
                 .error("MCP010", "session", "incomplete initialize handshake");
         }
-        for ((side, id), req) in &self.pending {
-            if !req.cancelled {
-                self.report.error(
-                    "MCP005",
-                    "session",
-                    format!("missing response to {side:?} {} id {id}", req.method),
-                );
-            }
+        let mut missing: Vec<_> = self.pending.iter().filter(|(_, q)| !q.cancelled).collect();
+        missing.sort_by_key(|(_, q)| q.frame);
+        for ((side, id), req) in missing {
+            self.report.error(
+                "MCP005",
+                "session",
+                format!("missing response to {side:?} {} id {id}", req.method),
+            );
         }
     }
     pub fn observe(&mut self, side: Side, v: &Value) {
@@ -133,6 +139,7 @@ impl Audit {
                 self.report.error("MCP010", path, "unexpected initialize");
             }
             self.state = State::Negotiating;
+            self.client_caps = p["capabilities"].clone();
             if p["protocolVersion"].as_str().is_none_or(str::is_empty)
                 || !info(&p["clientInfo"])
                 || !p["capabilities"].is_object()
@@ -157,6 +164,22 @@ impl Audit {
                 format!("{cap} capability not advertised or wrong request direction"),
             );
         }
+        let client_cap = match m {
+            "sampling/createMessage" => Some("sampling"),
+            "roots/list" => Some("roots"),
+            "elicitation/create" => Some("elicitation"),
+            _ => None,
+        };
+        if let Some(cap) = client_cap
+            && side == Side::Server
+            && !self.client_caps[cap].is_object()
+        {
+            self.report.error(
+                "MCP020",
+                path,
+                format!("{cap} capability not advertised by the client"),
+            );
+        }
         if m.ends_with("/list") && p.get("cursor").is_some_and(|v| !v.is_string()) {
             self.report.error("MCP021", path, "cursor must be a string");
         }
@@ -174,6 +197,7 @@ impl Audit {
         self.pending.insert(
             key,
             Pending {
+                frame: self.frame,
                 method: m.into(),
                 token,
                 progress: None,
@@ -255,11 +279,7 @@ impl Audit {
             );
         }
         if let Some(e) = error
-            && (!e["message"].is_string()
-                || !matches!(
-                    e["code"].as_i64(),
-                    Some(-32700 | -32603..=-32600 | -32099..=-32000)
-                ))
+            && (!e["message"].is_string() || !e["code"].as_i64().is_some_and(error_code))
         {
             self.report
                 .error("MCP007", path, "invalid JSON-RPC error code or message");
@@ -453,5 +473,60 @@ mod tests {
             );
         }
         assert_eq!(a.report.errors, 3);
+    }
+
+    #[test]
+    fn error_codes_outside_the_reserved_range() {
+        for (code, errors) in [
+            (json!(1001), 0),
+            (json!(-31999), 0),
+            (json!(-32769), 0),
+            (json!(-32000), 0),
+            (json!(-32700), 0),
+            (json!(-32768), 1),
+            (json!(-32100), 1),
+            (json!(1.5), 1),
+            (json!("1001"), 1),
+        ] {
+            let mut a = session();
+            a.observe(Client, &json!({"jsonrpc":"2.0","id":2,"method":"ping"}));
+            a.observe(
+                Server,
+                &json!({"jsonrpc":"2.0","id":2,"error":{"code":code,"message":"failed"}}),
+            );
+            assert_eq!(a.report.errors, errors, "{code}");
+        }
+    }
+
+    #[test]
+    fn server_requests_need_client_capabilities() {
+        for (method, cap) in [
+            ("sampling/createMessage", "sampling"),
+            ("roots/list", "roots"),
+            ("elicitation/create", "elicitation"),
+        ] {
+            let mut a = session();
+            a.observe(Server, &json!({"jsonrpc":"2.0","id":1,"method":method}));
+            let text = a.report.render(Format::Text, "stdio");
+            assert!(a.report.errors == 1 && text.contains("MCP020"), "{text}");
+            a.client_caps = json!({cap:{}});
+            a.observe(Server, &json!({"jsonrpc":"2.0","id":2,"method":method}));
+            assert_eq!(a.report.errors, 1);
+        }
+    }
+
+    #[test]
+    fn missing_responses_follow_request_order() {
+        let mut a = session();
+        for id in (2..20).rev() {
+            a.observe(Client, &json!({"jsonrpc":"2.0","id":id,"method":"ping"}));
+        }
+        a.finish();
+        let text = a.report.render(Format::Text, "stdio");
+        let ids: Vec<u64> = text
+            .lines()
+            .filter_map(|l| l.split_once(" id ")?.1.parse().ok())
+            .collect();
+        assert_eq!(ids, (2..20).rev().collect::<Vec<_>>());
     }
 }

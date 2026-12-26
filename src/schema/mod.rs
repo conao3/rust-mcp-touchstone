@@ -75,6 +75,20 @@ fn schema(root: &Value, path: &str, p: &[Provider], r: &mut Report) {
     walker.visit(root, path);
 }
 
+fn percent_decode(s: &str) -> Option<String> {
+    let mut input = s.bytes();
+    let mut bytes = Vec::with_capacity(s.len());
+    while let Some(b) = input.next() {
+        bytes.push(if b == b'%' {
+            let mut digit = || char::from(input.next()?).to_digit(16);
+            (digit()? * 16 + digit()?) as u8
+        } else {
+            b
+        });
+    }
+    String::from_utf8(bytes).ok()
+}
+
 struct Walker<'a> {
     root: &'a Value,
     openai: bool,
@@ -106,7 +120,11 @@ impl Walker<'_> {
         }
         self.active.insert(v);
         if self.openai {
-            if v["type"] == "object" || v.get("properties").is_some() {
+            let object = v["type"] == "object"
+                || v["type"]
+                    .as_array()
+                    .is_some_and(|types| types.iter().any(|t| t == "object"));
+            if object || v.get("properties").is_some() {
                 if v["additionalProperties"] != false {
                     self.report.error(
                         "MCP110",
@@ -187,7 +205,8 @@ impl Walker<'_> {
         if let Some(reference) = v["$ref"].as_str() {
             if let Some(target) = reference
                 .strip_prefix('#')
-                .and_then(|s| self.root.pointer(s))
+                .and_then(percent_decode)
+                .and_then(|s| self.root.pointer(&s))
             {
                 self.visit(target, &format!("{path}.$ref"));
             } else {
@@ -235,5 +254,50 @@ impl Walker<'_> {
             }
         }
         self.active.remove(&(v as *const _));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::report::Format;
+    use serde_json::json;
+
+    fn check(v: Value, p: Provider) -> String {
+        let mut r = Report::default();
+        document(&v, &[p], &mut r);
+        r.render(Format::Text, "schema")
+    }
+
+    #[test]
+    fn nullable_object_must_be_closed() {
+        for (kind, found) in [("object", true), ("string", false)] {
+            let text = check(
+                json!({"type":"object","additionalProperties":false,"required":["x"],
+                    "properties":{"x":{"type":[kind,"null"]}}}),
+                Provider::Openai,
+            );
+            assert_eq!(text.contains("MCP110"), found, "{text}");
+        }
+    }
+
+    #[test]
+    fn reference_fragments_are_percent_decoded() {
+        for (reference, rule) in [
+            ("#/$defs/a%20b", "MCP130"),
+            ("#/$defs/a b", "MCP130"),
+            ("#/$defs/a%2", "MCP103"),
+            ("#/$defs/a%+2b", "MCP103"),
+            ("#/$defs/a%FFb", "MCP103"),
+        ] {
+            let text = check(
+                json!({"type":"object","$defs":{"a b":{"type":"object",
+                    "properties":{"next":{"$ref":reference}}}}}),
+                Provider::Gemini,
+            );
+            for id in ["MCP103", "MCP130"] {
+                assert_eq!(text.contains(id), id == rule, "{reference}: {text}");
+            }
+        }
     }
 }

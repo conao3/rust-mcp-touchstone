@@ -179,3 +179,80 @@ fn proxy_relays_a_complete_live_session() {
     let summary: Value = serde_json::from_slice(&out.stderr).unwrap();
     assert_eq!(summary["errors"], 0);
 }
+
+#[test]
+fn proxy_relays_a_client_backlog() {
+    let mut child = cli()
+        .args(["proxy", "--", "cat"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let frame = format!(
+        "{{\"jsonrpc\":\"2.0\",\"method\":\"notifications/x\",\"params\":{{\"x\":\"{}\"}}}}\n",
+        "x".repeat(20_000)
+    );
+    let bytes = frame.repeat(300).into_bytes();
+    let expected = bytes.clone();
+    let mut input = child.stdin.take().unwrap();
+    let mut output = child.stdout.take().unwrap();
+    std::thread::spawn(move || input.write_all(&bytes));
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut relayed = Vec::new();
+        output.read_to_end(&mut relayed).unwrap();
+        tx.send(relayed)
+    });
+    let relayed = rx.recv_timeout(std::time::Duration::from_secs(60));
+    child.kill().unwrap();
+    child.wait().unwrap();
+    assert!(relayed.expect("proxy stalled") == expected);
+}
+
+#[test]
+fn proxy_drains_output_after_server_closes_stdin() {
+    let script = "exec 0<&-; echo ready; sleep 0.3; for i in 1 2 3 4 5; do echo $i; done";
+    let mut child = cli()
+        .args(["proxy", "--", "sh", "-c", script])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut output = BufReader::new(child.stdout.take().unwrap());
+    let mut relayed = String::new();
+    output.read_line(&mut relayed).unwrap();
+    let mut input = child.stdin.take().unwrap();
+    input.write_all(b"{}\n{}\n").unwrap();
+    output.read_to_string(&mut relayed).unwrap();
+    assert_eq!(relayed, "ready\n1\n2\n3\n4\n5\n");
+    let out = child.wait_with_output().unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    let report = String::from_utf8(out.stderr).unwrap();
+    assert_eq!(report.matches("MCP090").count(), 1, "{report}");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn report_write_failure_exits_with_status_2() {
+    let full = || {
+        fs::OpenOptions::new()
+            .write(true)
+            .open("/dev/full")
+            .unwrap()
+    };
+    let status = cli()
+        .args(["check-schema", "Cargo.lock"])
+        .stdout(full())
+        .status()
+        .unwrap();
+    assert_eq!(status.code(), Some(2));
+    let status = cli()
+        .args(["proxy", "--", "true"])
+        .stdin(Stdio::null())
+        .stderr(full())
+        .status()
+        .unwrap();
+    assert_eq!(status.code(), Some(2));
+}
