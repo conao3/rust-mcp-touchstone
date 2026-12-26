@@ -7,3 +7,4 @@ mod protocol;
 mod report;
 mod rules;
 mod schema;
+mod scoreboard;

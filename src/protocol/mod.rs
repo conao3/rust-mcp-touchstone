@@ -19,6 +19,7 @@ use std::{
 };
 
 const TIMEOUT: Duration = Duration::from_secs(10);
+const ELICITATION: &str = "touchstone-elicitation";
 
 type Input = Arc<Mutex<Option<ChildStdin>>>;
 struct Process {
@@ -194,11 +195,15 @@ fn reply(id: &Value, result: Value) -> Value {
     json!({"jsonrpc":"2.0","id":id,"result":result})
 }
 
-fn answer(msg: &Value) -> Value {
-    if msg["method"] == "ping" {
-        reply(&msg["id"], json!({}))
-    } else {
-        rpc_error(&msg["id"], -32601, "Method not found")
+fn answer(a: &Audit, msg: &Value) -> Value {
+    match msg["method"].as_str() {
+        Some("ping") => reply(&msg["id"], json!({})),
+        Some("elicitation/create")
+            if a.structured() && a.client_caps["elicitation"].is_object() =>
+        {
+            reply(&msg["id"], json!({"action":"decline"}))
+        }
+        _ => rpc_error(&msg["id"], -32601, "Method not found"),
     }
 }
 
@@ -230,7 +235,7 @@ impl Peer {
                         return Ok(msg);
                     }
                     if msg.get("id").is_some() {
-                        let response = answer(&msg);
+                        let response = answer(a, &msg);
                         send(child, a, Client, &response)?;
                     }
                 }
@@ -239,14 +244,28 @@ impl Peer {
     }
 }
 
-pub fn server(a: &mut Audit, url: Option<String>, cmd: Vec<String>) -> Result<()> {
+/// Optional server probe settings.
+pub struct Options {
+    pub elicitation: bool,
+    pub calls: Vec<(String, Value)>,
+}
+
+pub fn server(
+    a: &mut Audit,
+    url: Option<String>,
+    cmd: Vec<String>,
+    options: &Options,
+) -> Result<()> {
     let mut peer = if let Some(url) = url {
         Peer::Http(http::Http::new(url)?)
     } else {
         let (tx, rx) = mpsc::sync_channel(64);
         Peer::Stdio(Process::spawn(cmd, tx, Server)?, rx)
     };
-    let result = probe(a, &mut peer);
+    let mut result = probe(a, &mut peer, options);
+    if let (Ok(()), Peer::Http(http)) = (&result, &peer) {
+        result = http.edges(a);
+    }
     let shutdown = match peer {
         Peer::Http(http) => http.close(a),
         Peer::Stdio(child, rx) => shutdown(a, Server, child, &rx),
@@ -257,13 +276,18 @@ pub fn server(a: &mut Audit, url: Option<String>, cmd: Vec<String>) -> Result<()
 fn identity() -> Value {
     json!({"name":crate::CRATE_NAME,"version":env!("CARGO_PKG_VERSION")})
 }
-fn probe(a: &mut Audit, peer: &mut Peer) -> Result<()> {
+fn probe(a: &mut Audit, peer: &mut Peer, options: &Options) -> Result<()> {
+    let capabilities = if options.elicitation {
+        json!({"elicitation":{}})
+    } else {
+        json!({})
+    };
     peer.exchange(
         a,
         request(
             1,
             "initialize",
-            json!({"protocolVersion":VERSIONS[0],"capabilities":{},"clientInfo":identity()}),
+            json!({"protocolVersion":VERSIONS[0],"capabilities":capabilities,"clientInfo":identity()}),
         ),
     )?;
     ensure!(
@@ -275,6 +299,7 @@ fn probe(a: &mut Audit, peer: &mut Peer) -> Result<()> {
         json!({"jsonrpc":"2.0","method":"notifications/initialized"}),
     )?;
     let mut id = 1;
+    let mut resource = None;
     for cap in ["tools", "resources", "prompts"] {
         if !a.caps[cap].is_object() {
             continue;
@@ -290,6 +315,9 @@ fn probe(a: &mut Audit, peer: &mut Peer) -> Result<()> {
                     .error("MCP020", &method, "advertised list request failed");
                 break;
             }
+            if cap == "resources" && resource.is_none() {
+                resource = msg["result"][cap][0]["uri"].as_str().map(str::to_owned);
+            }
             let Some(cursor) = msg["result"].get("nextCursor") else {
                 break;
             };
@@ -302,6 +330,30 @@ fn probe(a: &mut Audit, peer: &mut Peer) -> Result<()> {
             params = json!({"cursor":cursor});
         }
     }
+    if a.caps["resources"]["subscribe"] == true
+        && let Some(uri) = resource
+    {
+        a.report.check(&["MCP072"]);
+        for method in ["resources/subscribe", "resources/unsubscribe"] {
+            id += 1;
+            let msg = peer.exchange(a, request(id, method, json!({"uri":uri})))?;
+            if msg.get("error").is_some() {
+                a.report
+                    .error("MCP072", method, "advertised subscription request failed");
+                break;
+            }
+        }
+    }
+    for (name, arguments) in &options.calls {
+        a.report.check(&["MCP036"]);
+        id += 1;
+        let params = json!({"name":name,"arguments":arguments});
+        let msg = peer.exchange(a, request(id, "tools/call", params))?;
+        if msg.get("error").is_some() || msg["result"]["isError"] == true {
+            a.report
+                .error("MCP036", name, "requested tool call returned an error");
+        }
+    }
     let method = if a.caps["tools"].is_object() {
         "tools/call"
     } else if a.caps["resources"].is_object() {
@@ -311,6 +363,7 @@ fn probe(a: &mut Audit, peer: &mut Peer) -> Result<()> {
     } else {
         return Ok(());
     };
+    a.report.check(&["MCP022"]);
     let msg = peer.exchange(a, request(id + 1, method, json!({})))?;
     if msg["error"]["code"] != -32602 {
         a.report.error(
@@ -334,11 +387,16 @@ fn fixture_tool(name: &str) -> Value {
 pub fn client(a: &mut Audit, cmd: Vec<String>) -> Result<()> {
     let (tx, rx) = mpsc::sync_channel(64);
     let mut child = Process::spawn(cmd, tx, Client)?;
+    a.report.check(&["MCP050"]);
     let mut listed = false;
     let mut paged = false;
     let mut tool_error = false;
     let mut standard_error = false;
+    let mut eliciting = false;
     loop {
+        if paged && tool_error && standard_error && !eliciting {
+            return shutdown(a, Client, child, &rx);
+        }
         let (_, bytes) = rx.recv_timeout(TIMEOUT)?;
         let bytes = bytes?;
         if bytes.is_empty() {
@@ -353,6 +411,25 @@ pub fn client(a: &mut Audit, cmd: Vec<String>) -> Result<()> {
                 Server,
                 &json!({"jsonrpc":"2.0","method":"notifications/touchstone/unknown","params":{}}),
             )?;
+            if !eliciting && a.structured() && a.client_caps["elicitation"].is_object() {
+                eliciting = true;
+                let form = json!({"message":"Enter a name for the conformance check",
+                    "requestedSchema":{"type":"object","properties":{"name":{"type":"string"}},
+                        "required":["name"]}});
+                let mut elicit = request(1, "elicitation/create", form);
+                elicit["id"] = json!(ELICITATION);
+                send(&mut child, a, Server, &elicit)?;
+            }
+            continue;
+        }
+        if msg.get("method").is_none() {
+            if eliciting && msg["id"] == ELICITATION {
+                if msg.get("error").is_some() {
+                    a.report
+                        .error("MCP061", "client", "advertised elicitation request failed");
+                }
+                eliciting = false;
+            }
             continue;
         }
         let Some(id) = msg.get("id") else {
@@ -405,9 +482,6 @@ pub fn client(a: &mut Audit, cmd: Vec<String>) -> Result<()> {
             _ => rpc_error(id, -32601, "Method not found"),
         };
         send(&mut child, a, Server, &response)?;
-        if paged && tool_error && standard_error {
-            return shutdown(a, Client, child, &rx);
-        }
     }
     a.report.error(
         "MCP050",

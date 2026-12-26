@@ -2,8 +2,12 @@ use crate::{
     report::Report,
     schema::{self, Provider},
 };
-use serde_json::Value;
-use std::collections::{HashMap, HashSet};
+use jsonschema::Validator;
+use serde_json::{Value, json};
+use std::{
+    collections::{HashMap, HashSet},
+    sync::Arc,
+};
 
 pub const VERSIONS: [&str; 3] = ["2025-06-18", "2025-03-26", "2024-11-05"];
 
@@ -37,6 +41,9 @@ struct Pending {
     progress: Option<f64>,
     cancelled: bool,
     cursor: Option<Value>,
+    uri: Option<String>,
+    /// Schema for the structured tool result or accepted elicitation content.
+    expects: Option<Arc<Validator>>,
 }
 
 #[derive(Default)]
@@ -45,7 +52,10 @@ pub struct Audit {
     pub report: Report,
     pub version: String,
     pub caps: Value,
-    client_caps: Value,
+    pub client_caps: Value,
+    outputs: HashMap<String, Arc<Validator>>,
+    /// Subscribed URIs, true once the server has confirmed the subscription.
+    subscriptions: HashMap<String, bool>,
     state: State,
     pending: HashMap<(Side, Value), Pending>,
     used: HashSet<(Side, Value)>,
@@ -71,10 +81,15 @@ impl Audit {
             ..Self::default()
         }
     }
+    /// Whether the session negotiated structured tool output and elicitation.
+    pub fn structured(&self) -> bool {
+        self.version == "2025-06-18"
+    }
     pub fn finish(&mut self) {
         if self.frame == 0 {
             return;
         }
+        self.report.check(&["MCP005", "MCP010"]);
         if self.state != State::Ready {
             self.report
                 .error("MCP010", "session", "incomplete initialize handshake");
@@ -92,11 +107,13 @@ impl Audit {
     pub fn observe(&mut self, side: Side, v: &Value) {
         self.frame += 1;
         let path = &format!("{side:?}[{}]", self.frame);
+        self.report.check(&["MCP001"]);
         if v["jsonrpc"] != "2.0" || !v.is_object() {
             self.report
                 .error("MCP001", path, "expected JSON-RPC 2.0 object");
         }
         if let Some(method) = v.get("method") {
+            self.report.check(&["MCP002", "MCP003"]);
             let Some(method) = method.as_str() else {
                 self.report.error("MCP002", path, "method must be a string");
                 return;
@@ -127,6 +144,7 @@ impl Audit {
     }
 
     fn request(&mut self, side: Side, m: &str, v: &Value, path: &str) {
+        self.report.check(&["MCP004"]);
         let key = (side, v["id"].clone());
         if !id(&key.1) || !self.used.insert(key.clone()) {
             self.report
@@ -135,6 +153,7 @@ impl Audit {
         }
         let p = &v["params"];
         if m == "initialize" {
+            self.report.check(&["MCP010", "MCP011", "MCP020"]);
             if side != Side::Client || self.state != State::Start {
                 self.report.error("MCP010", path, "unexpected initialize");
             }
@@ -150,9 +169,20 @@ impl Audit {
                     "initialize requires protocolVersion, capabilities and clientInfo",
                 );
             }
-        } else if m != "ping" && self.state != State::Ready {
-            self.report
-                .error("MCP012", path, "request before notifications/initialized");
+            if self
+                .client_caps
+                .get("elicitation")
+                .is_some_and(|c| !c.is_object())
+            {
+                self.report
+                    .error("MCP020", path, "invalid elicitation capability");
+            }
+        } else if m != "ping" {
+            self.report.check(&["MCP012"]);
+            if self.state != State::Ready {
+                self.report
+                    .error("MCP012", path, "request before notifications/initialized");
+            }
         }
         if let Some((cap, _)) = m.split_once('/')
             && matches!(cap, "tools" | "resources" | "prompts")
@@ -170,6 +200,9 @@ impl Audit {
             "elicitation/create" => Some("elicitation"),
             _ => None,
         };
+        if client_cap.is_some() || m.contains('/') {
+            self.report.check(&["MCP020"]);
+        }
         if let Some(cap) = client_cap
             && side == Side::Server
             && !self.client_caps[cap].is_object()
@@ -183,7 +216,23 @@ impl Audit {
         if m.ends_with("/list") && p.get("cursor").is_some_and(|v| !v.is_string()) {
             self.report.error("MCP021", path, "cursor must be a string");
         }
+        let mut uri = None;
+        let mut expects = None;
+        match m {
+            "tools/call" => {
+                expects = p["name"]
+                    .as_str()
+                    .and_then(|n| self.outputs.get(n))
+                    .cloned();
+            }
+            "elicitation/create" => expects = self.elicitation(side, p, path),
+            "resources/subscribe" | "resources/unsubscribe" => uri = self.subscription(m, p, path),
+            _ => {}
+        }
         let token = p.pointer("/_meta/progressToken").cloned();
+        if token.is_some() {
+            self.report.check(&["MCP040"]);
+        }
         if let Some(t) = &token
             && (!id(t)
                 || self
@@ -203,8 +252,51 @@ impl Audit {
                 progress: None,
                 cancelled: false,
                 cursor: p.get("cursor").cloned(),
+                uri,
+                expects,
             },
         );
+    }
+
+    fn elicitation(&mut self, side: Side, p: &Value, path: &str) -> Option<Arc<Validator>> {
+        if side != Side::Server || !self.structured() {
+            self.report.error(
+                "MCP020",
+                path,
+                "elicitation is a server request that requires 2025-06-18",
+            );
+            return None;
+        }
+        self.report.check(&["MCP060"]);
+        let schema = &p["requestedSchema"];
+        let validator = form(schema)
+            .then(|| jsonschema::validator_for(schema).ok())
+            .flatten();
+        if !p["message"].is_string() || validator.is_none() {
+            self.report.error(
+                "MCP060",
+                path,
+                "elicitation requires a message and a flat requestedSchema of primitive properties",
+            );
+        }
+        validator.map(Arc::new)
+    }
+
+    fn subscription(&mut self, m: &str, p: &Value, path: &str) -> Option<String> {
+        self.report.check(&["MCP070"]);
+        if self.caps["resources"].is_object() && self.caps["resources"]["subscribe"] != true {
+            self.report
+                .error("MCP020", path, "resources.subscribe not enabled");
+        }
+        let Some(uri) = p["uri"].as_str() else {
+            self.report
+                .error("MCP070", path, format!("{m} requires a uri string"));
+            return None;
+        };
+        if m == "resources/subscribe" {
+            self.subscriptions.entry(uri.into()).or_default();
+        }
+        Some(uri.into())
     }
 
     fn notification(&mut self, side: Side, m: &str, p: &Value, path: &str) {
@@ -212,13 +304,33 @@ impl Audit {
             "notifications/tools/list_changed"
             | "notifications/resources/list_changed"
             | "notifications/prompts/list_changed" => {
+                self.report.check(&["MCP020"]);
                 let cap = m.split('/').nth(1).unwrap();
+                if cap == "tools" {
+                    // Calls may already be answered by a replaced definition.
+                    self.outputs.clear();
+                    self.pending.values_mut().for_each(|q| q.expects = None);
+                }
                 if side != Side::Server || self.caps[cap]["listChanged"] != true {
                     self.report
                         .error("MCP020", path, format!("{cap}.listChanged not enabled"));
                 }
             }
+            "notifications/resources/updated" => {
+                self.report.check(&["MCP020", "MCP071"]);
+                if side != Side::Server || self.caps["resources"]["subscribe"] != true {
+                    self.report
+                        .error("MCP020", path, "resources.subscribe not enabled");
+                } else if !p["uri"]
+                    .as_str()
+                    .is_some_and(|uri| self.subscriptions.keys().any(|s| covers(s, uri)))
+                {
+                    self.report
+                        .error("MCP071", path, "update for a resource without subscription");
+                }
+            }
             "notifications/initialized" => {
+                self.report.check(&["MCP010"]);
                 if side != Side::Client || self.state != State::Accepted {
                     self.report.error(
                         "MCP010",
@@ -230,6 +342,7 @@ impl Audit {
                 }
             }
             "notifications/cancelled" => {
+                self.report.check(&["MCP041"]);
                 match self.pending.get_mut(&(side, p["requestId"].clone())) {
                     Some(q) if q.method != "initialize" && !q.cancelled => q.cancelled = true,
                     _ => self
@@ -238,6 +351,7 @@ impl Audit {
                 }
             }
             "notifications/progress" => {
+                self.report.check(&["MCP040", "MCP042"]);
                 let token = &p["progressToken"];
                 let q = self.pending.iter_mut().find(|((s, _), q)| {
                     *s == side.peer() && !q.cancelled && q.token.as_ref() == Some(token)
@@ -267,7 +381,11 @@ impl Audit {
     }
 
     fn response(&mut self, side: Side, v: &Value, path: &str) {
+        self.report.check(&["MCP005", "MCP006"]);
         let error = v.get("error");
+        if error.is_some() {
+            self.report.check(&["MCP007"]);
+        }
         if error.is_some() == v.get("result").is_some()
             || v.get("params").is_some()
             || error.is_none() && !v["result"].is_object()
@@ -302,11 +420,18 @@ impl Audit {
                 self.report
                     .error("MCP020", path, "advertised method unavailable");
             }
+            if q.method == "resources/subscribe"
+                && let Some(uri) = &q.uri
+                && self.subscriptions.get(uri) == Some(&false)
+            {
+                self.subscriptions.remove(uri);
+            }
             return;
         }
         let result = &v["result"];
         match q.method.as_str() {
             "initialize" => {
+                self.report.check(&["MCP011", "MCP020"]);
                 self.version = result["protocolVersion"]
                     .as_str()
                     .unwrap_or_default()
@@ -333,10 +458,21 @@ impl Audit {
                         );
                     }
                 }
+                if self.caps["resources"]
+                    .get("subscribe")
+                    .is_some_and(|b| !b.is_boolean())
+                {
+                    self.report
+                        .error("MCP020", path, "invalid resources.subscribe flag");
+                }
                 self.state = State::Accepted;
             }
             "tools/list" | "resources/list" | "prompts/list" => {
+                self.report.check(&["MCP021", "MCP030"]);
                 let kind = q.method.split_once('/').unwrap().0;
+                if kind == "tools" && q.cursor.is_none() {
+                    self.outputs.clear();
+                }
                 let cursors = self.cursors.entry(kind.into()).or_default();
                 if q.cursor.is_none() {
                     cursors.clear();
@@ -354,6 +490,12 @@ impl Audit {
                         let at = format!("{path}.{kind}[{i}]");
                         if kind == "tools" {
                             schema::tool(item, &at, &self.providers, &mut self.report);
+                            if self.structured()
+                                && let Some(schema) = schema::output(item, &at, &mut self.report)
+                                && let Some(name) = item["name"].as_str()
+                            {
+                                self.outputs.insert(name.into(), Arc::new(schema));
+                            }
                         } else if !item["name"].is_string()
                             || kind == "resources" && !item["uri"].is_string()
                         {
@@ -365,21 +507,134 @@ impl Audit {
                         .error("MCP030", path, format!("expected {kind} array"));
                 }
             }
-            "tools/call"
+            "tools/call" => {
+                self.report.check(&["MCP032"]);
                 if result.get("isError").is_some_and(|v| !v.is_boolean())
                     || result["content"]
                         .as_array()
-                        .is_none_or(|a| !a.iter().all(content)) =>
-            {
-                self.report.error(
-                    "MCP032",
-                    path,
-                    "expected boolean isError when present and valid content blocks",
-                );
+                        .is_none_or(|a| !a.iter().all(content))
+                {
+                    self.report.error(
+                        "MCP032",
+                        path,
+                        "expected boolean isError when present and valid content blocks",
+                    );
+                }
+                if self.structured() {
+                    self.structured_result(q.expects.as_deref(), result, path);
+                }
+            }
+            "elicitation/create" => self.elicited(q.expects.as_deref(), result, path),
+            "resources/subscribe" => {
+                if let Some(uri) = q.uri {
+                    self.subscriptions.insert(uri, true);
+                }
+            }
+            "resources/unsubscribe" => {
+                if let Some(uri) = q.uri {
+                    self.subscriptions.remove(&uri);
+                }
             }
             _ => {}
         }
     }
+
+    fn structured_result(&mut self, schema: Option<&Validator>, result: &Value, path: &str) {
+        let schema = schema.filter(|_| result["isError"] != true);
+        let Some(value) = result.get("structuredContent") else {
+            if schema.is_some() {
+                self.report.error(
+                    "MCP034",
+                    path,
+                    "outputSchema requires structuredContent in the result",
+                );
+            }
+            return;
+        };
+        self.report.check(&["MCP034", "MCP035"]);
+        if !value.is_object() {
+            self.report
+                .error("MCP034", path, "structuredContent must be an object");
+        } else if let Some(e) = schema.and_then(|s| s.iter_errors(value).next()) {
+            self.report.error(
+                "MCP034",
+                path,
+                format!("structuredContent{}: {e}", e.instance_path),
+            );
+        }
+        let repeated = result["content"].as_array().is_some_and(|blocks| {
+            blocks
+                .iter()
+                .filter_map(|b| b["text"].as_str())
+                .any(|t| serde_json::from_str::<Value>(t).is_ok_and(|t| t == *value))
+        });
+        if !repeated {
+            self.report.warn(
+                "MCP035",
+                path,
+                "repeat structuredContent as JSON in a text block",
+            );
+        }
+    }
+
+    fn elicited(&mut self, schema: Option<&Validator>, result: &Value, path: &str) {
+        self.report.check(&["MCP061"]);
+        let content = result.get("content");
+        match result["action"].as_str() {
+            Some("accept") => {
+                let empty = json!({});
+                let content = content.unwrap_or(&empty);
+                if !content.is_object() {
+                    self.report
+                        .error("MCP061", path, "accepted content must be an object");
+                } else if let Some(e) = schema.and_then(|s| s.iter_errors(content).next()) {
+                    self.report
+                        .error("MCP061", path, format!("content{}: {e}", e.instance_path));
+                }
+            }
+            Some("decline" | "cancel") => {
+                if content.is_some() {
+                    self.report
+                        .warn("MCP061", path, "omit content unless action is accept");
+                }
+            }
+            _ => self
+                .report
+                .error("MCP061", path, "action must be accept, decline or cancel"),
+        }
+    }
+}
+
+/// Whether an update for `uri` belongs to the subscribed resource or one below it.
+fn covers(subscribed: &str, uri: &str) -> bool {
+    uri.strip_prefix(subscribed).is_some_and(|rest| {
+        rest.is_empty() || subscribed.ends_with('/') || rest.starts_with(['/', '?', '#'])
+    })
+}
+
+/// Accepts the restricted elicitation schema: an object with primitive properties only.
+fn form(v: &Value) -> bool {
+    let Some(properties) = v["properties"].as_object() else {
+        return false;
+    };
+    v["type"] == "object"
+        && v.get("required").is_none_or(|r| {
+            r.as_array().is_some_and(|r| {
+                r.iter()
+                    .all(|k| k.as_str().is_some_and(|k| properties.contains_key(k)))
+            })
+        })
+        && properties.values().all(|p| match p["type"].as_str() {
+            Some("string") => {
+                p.get("format").is_none_or(|f| {
+                    matches!(f.as_str(), Some("email" | "uri" | "date" | "date-time"))
+                }) && p
+                    .get("enum")
+                    .is_none_or(|e| e.as_array().is_some_and(|e| e.iter().all(Value::is_string)))
+            }
+            Some("number" | "integer" | "boolean") => true,
+            _ => false,
+        })
 }
 
 fn content(v: &Value) -> bool {
@@ -399,7 +654,7 @@ fn content(v: &Value) -> bool {
 mod tests {
     use super::{Audit, Side::*, VERSIONS};
     use crate::report::Format;
-    use serde_json::json;
+    use serde_json::{Value, json};
 
     fn session() -> Audit {
         let mut a = Audit::default();
@@ -506,11 +761,19 @@ mod tests {
             ("elicitation/create", "elicitation"),
         ] {
             let mut a = session();
-            a.observe(Server, &json!({"jsonrpc":"2.0","id":1,"method":method}));
+            let params =
+                json!({"message":"Name?","requestedSchema":{"type":"object","properties":{}}});
+            a.observe(
+                Server,
+                &json!({"jsonrpc":"2.0","id":1,"method":method,"params":params}),
+            );
             let text = a.report.render(Format::Text, "stdio");
             assert!(a.report.errors == 1 && text.contains("MCP020"), "{text}");
             a.client_caps = json!({cap:{}});
-            a.observe(Server, &json!({"jsonrpc":"2.0","id":2,"method":method}));
+            a.observe(
+                Server,
+                &json!({"jsonrpc":"2.0","id":2,"method":method,"params":params}),
+            );
             assert_eq!(a.report.errors, 1);
         }
     }
@@ -528,5 +791,223 @@ mod tests {
             .filter_map(|l| l.split_once(" id ")?.1.parse().ok())
             .collect();
         assert_eq!(ids, (2..20).rev().collect::<Vec<_>>());
+    }
+
+    fn exchange(
+        a: &mut Audit,
+        from: super::Side,
+        id: u32,
+        method: &str,
+        params: Value,
+        result: Value,
+    ) {
+        a.observe(
+            from,
+            &json!({"jsonrpc":"2.0","id":id,"method":method,"params":params}),
+        );
+        a.observe(
+            from.peer(),
+            &json!({"jsonrpc":"2.0","id":id,"result":result}),
+        );
+    }
+
+    #[test]
+    fn structured_content_follows_the_listed_output_schema() {
+        let text = |t: &str| json!([{"type":"text","text":t}]);
+        for (result, rule) in [
+            (
+                json!({"content":text("{\"n\":1}"),"structuredContent":{"n":1}}),
+                "",
+            ),
+            (json!({"content":text("failed"),"isError":true}), ""),
+            (
+                json!({"content":text("1"),"structuredContent":{"n":1}}),
+                "warning MCP035",
+            ),
+            (
+                json!({"content":text("{\"n\":\"1\"}"),"structuredContent":{"n":"1"}}),
+                "error MCP034",
+            ),
+            (
+                json!({"content":text("[1]"),"structuredContent":[1]}),
+                "error MCP034",
+            ),
+            (json!({"content":text("1")}), "error MCP034"),
+        ] {
+            let mut a = session();
+            let tools = json!([{"name":"count","inputSchema":{"type":"object"},"outputSchema":{
+                "type":"object","properties":{"n":{"type":"integer"}},"required":["n"]}}]);
+            exchange(
+                &mut a,
+                Client,
+                2,
+                "tools/list",
+                json!({}),
+                json!({"tools":tools}),
+            );
+            exchange(
+                &mut a,
+                Client,
+                3,
+                "tools/call",
+                json!({"name":"count"}),
+                result,
+            );
+            let out = a.report.render(Format::Text, "stdio");
+            let expected = if rule.is_empty() { 1 } else { 2 };
+            assert!(
+                out.contains(rule) && out.lines().count() == expected,
+                "{out}"
+            );
+        }
+    }
+
+    #[test]
+    fn stale_output_schemas_are_dropped() {
+        let mut a = session();
+        a.caps = json!({"tools":{"listChanged":true}});
+        let tools =
+            json!([{"name":"t","inputSchema":{"type":"object"},"outputSchema":{"type":"object"}}]);
+        exchange(
+            &mut a,
+            Client,
+            2,
+            "tools/list",
+            json!({}),
+            json!({"tools":tools}),
+        );
+        a.observe(
+            Server,
+            &json!({"jsonrpc":"2.0","method":"notifications/tools/list_changed"}),
+        );
+        exchange(
+            &mut a,
+            Client,
+            3,
+            "tools/call",
+            json!({"name":"t"}),
+            json!({"content":[]}),
+        );
+        assert_eq!(a.report.errors, 0);
+    }
+
+    #[test]
+    fn elicitation_requests_and_results() {
+        let form = |p: Value| json!({"message":"Age?","requestedSchema":{"type":"object","properties":{"age":p},"required":["age"]}});
+        let age = form(json!({"type":"integer"}));
+        let declined = json!({"action":"decline"});
+        for (params, result, rule) in [
+            (
+                age.clone(),
+                json!({"action":"accept","content":{"age":3}}),
+                "",
+            ),
+            (age.clone(), declined.clone(), ""),
+            (age.clone(), json!({"action":"cancel"}), ""),
+            (
+                age.clone(),
+                json!({"action":"cancel","content":{}}),
+                "warning MCP061",
+            ),
+            (
+                age.clone(),
+                json!({"action":"accept","content":{"age":"3"}}),
+                "error MCP061",
+            ),
+            (age.clone(), json!({"action":"accept"}), "error MCP061"),
+            (age.clone(), json!({"action":"reject"}), "error MCP061"),
+            (
+                form(json!({"type":"object"})),
+                declined.clone(),
+                "error MCP060",
+            ),
+            (
+                form(json!({"type":"string","format":"ipv4"})),
+                declined.clone(),
+                "error MCP060",
+            ),
+            (
+                json!({"requestedSchema":age["requestedSchema"]}),
+                declined.clone(),
+                "error MCP060",
+            ),
+        ] {
+            let mut a = session();
+            a.client_caps = json!({"elicitation":{}});
+            exchange(&mut a, Server, 1, "elicitation/create", params, result);
+            let out = a.report.render(Format::Text, "stdio");
+            let expected = if rule.is_empty() { 1 } else { 2 };
+            assert!(
+                out.contains(rule) && out.lines().count() == expected,
+                "{out}"
+            );
+        }
+        let mut a = session();
+        a.client_caps = json!({"elicitation":{}});
+        a.version = "2025-03-26".into();
+        exchange(&mut a, Server, 1, "elicitation/create", age, declined);
+        assert!(a.report.render(Format::Text, "stdio").contains("MCP020"));
+    }
+
+    #[test]
+    fn updates_need_an_active_subscription() {
+        let updated = |uri: &str| json!({"jsonrpc":"2.0","method":"notifications/resources/updated","params":{"uri":uri}});
+        let uri = json!({"uri":"file:///a"});
+        let mut a = session();
+        a.caps = json!({"resources":{"subscribe":true}});
+        exchange(
+            &mut a,
+            Client,
+            2,
+            "resources/subscribe",
+            uri.clone(),
+            json!({}),
+        );
+        a.observe(Server, &updated("file:///a"));
+        a.observe(Server, &updated("file:///a/b"));
+        assert_eq!(a.report.errors, 0);
+        a.observe(Server, &updated("file:///ab"));
+        assert_eq!(a.report.errors, 1);
+        exchange(
+            &mut a,
+            Client,
+            3,
+            "resources/unsubscribe",
+            uri.clone(),
+            json!({}),
+        );
+        a.observe(Server, &updated("file:///a"));
+        assert_eq!(a.report.errors, 2);
+        a.observe(
+            Client,
+            &json!({"jsonrpc":"2.0","id":4,"method":"resources/subscribe","params":uri}),
+        );
+        a.observe(
+            Server,
+            &json!({"jsonrpc":"2.0","id":4,"error":{"code":-32002,"message":"missing"}}),
+        );
+        a.observe(Server, &updated("file:///a"));
+        assert_eq!(a.report.errors, 3);
+        exchange(
+            &mut a,
+            Client,
+            5,
+            "resources/subscribe",
+            json!({}),
+            json!({}),
+        );
+        a.caps = json!({"resources":{}});
+        exchange(
+            &mut a,
+            Client,
+            6,
+            "resources/subscribe",
+            json!({"uri":"x:y"}),
+            json!({}),
+        );
+        let out = a.report.render(Format::Text, "stdio");
+        for (rule, n) in [("MCP071", 3), ("MCP070", 1), ("MCP020", 1)] {
+            assert_eq!(out.matches(rule).count(), n, "{out}");
+        }
     }
 }

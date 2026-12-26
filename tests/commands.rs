@@ -124,7 +124,12 @@ fn streamable_http_session() {
                 "application/json",
                 r#"{"jsonrpc":"2.0","id":3,"error":{"code":-32602,"message":"invalid"}}"#,
             ),
+            ("400 Bad Request", "application/json", ""),
+            ("404 Not Found", "application/json", ""),
+            ("400 Bad Request", "application/json", ""),
+            ("403 Forbidden", "application/json", ""),
             ("204 No Content", "application/json", ""),
+            ("404 Not Found", "application/json", ""),
         ];
         for (i, (status, mime, body)) in responses.into_iter().enumerate() {
             let mut socket = listener.accept().unwrap().0;
@@ -136,7 +141,8 @@ fn streamable_http_session() {
                 .take_while(|s| !s.is_empty())
                 .map(|s| s.to_lowercase())
                 .collect();
-            if i > 0 {
+            // Requests 4 to 7 probe invalid headers, 8 terminates the session and 9 reuses it.
+            if i > 0 && !(4..8).contains(&i) {
                 assert!(headers.iter().any(|s| s == "mcp-session-id: fixture"));
                 assert!(
                     headers
@@ -144,7 +150,7 @@ fn streamable_http_session() {
                         .any(|s| s == "mcp-protocol-version: 2025-06-18")
                 );
             }
-            assert_eq!(headers[0].starts_with("delete "), i == 4);
+            assert_eq!(headers[0].starts_with("delete "), i == 8);
             if let Some(n) = headers
                 .iter()
                 .find_map(|s| s.strip_prefix("content-length: "))

@@ -1,5 +1,6 @@
 use crate::report::Report;
 use clap::ValueEnum;
+use jsonschema::Validator;
 use serde_json::Value;
 use std::collections::HashSet;
 
@@ -11,6 +12,7 @@ pub enum Provider {
 }
 
 pub fn document(v: &Value, p: &[Provider], r: &mut Report) {
+    r.check(&["MCP030"]);
     if let Some(list) = v
         .pointer("/result/tools")
         .or_else(|| v.get("tools"))
@@ -18,24 +20,29 @@ pub fn document(v: &Value, p: &[Provider], r: &mut Report) {
     {
         if let Some(tools) = list.as_array() {
             for (i, t) in tools.iter().enumerate() {
-                tool(t, &format!("$.tools[{i}]"), p, r);
+                let path = format!("$.tools[{i}]");
+                tool(t, &path, p, r);
+                output(t, &path, r);
             }
         } else {
             r.error("MCP030", "$.tools", "expected a tool array");
         }
     } else if v.get("inputSchema").is_some() || v.get("name").is_some() {
         tool(v, "$", p, r);
+        output(v, "$", r);
     } else {
         schema(v, "$", p, r);
     }
 }
 
 pub fn tool(t: &Value, path: &str, p: &[Provider], r: &mut Report) {
+    r.check(&["MCP031"]);
     let name = t["name"].as_str().unwrap_or_default();
     if name.is_empty() {
         r.error("MCP031", path, "tool requires a nonempty name");
     }
     if p.contains(&Provider::Anthropic) {
+        r.check(&["MCP120", "MCP121"]);
         if !(1..=128).contains(&name.len())
             || !name
                 .bytes()
@@ -57,7 +64,40 @@ pub fn tool(t: &Value, path: &str, p: &[Provider], r: &mut Report) {
     schema(&t["inputSchema"], &format!("{path}.inputSchema"), p, r);
 }
 
+/// Checks a tool's `outputSchema` and compiles it to validate structured results.
+pub fn output(t: &Value, path: &str, r: &mut Report) -> Option<Validator> {
+    let schema = t.get("outputSchema")?;
+    let path = &format!("{path}.outputSchema");
+    r.check(&["MCP033"]);
+    if schema["type"] != "object" || !matches!(jsonschema::meta::try_is_valid(schema), Ok(true)) {
+        r.error(
+            "MCP033",
+            path,
+            "output schema must be valid JSON Schema with type object",
+        );
+        return None;
+    }
+    match jsonschema::validator_for(schema) {
+        Ok(validator) => Some(validator),
+        Err(e) => {
+            r.warn(
+                "MCP033",
+                path,
+                format!("structured results cannot be validated: {e}"),
+            );
+            None
+        }
+    }
+}
+
 fn schema(root: &Value, path: &str, p: &[Provider], r: &mut Report) {
+    r.check(&["MCP100", "MCP101", "MCP102"]);
+    if p.contains(&Provider::Openai) {
+        r.check(&["MCP110", "MCP111", "MCP112"]);
+    }
+    if p.contains(&Provider::Gemini) {
+        r.check(&["MCP130", "MCP131", "MCP132", "MCP133"]);
+    }
     if root["type"] != "object" {
         r.error("MCP100", path, "input schema must declare type object");
     }
@@ -203,6 +243,7 @@ impl Walker<'_> {
             }
         }
         if let Some(reference) = v["$ref"].as_str() {
+            self.report.check(&["MCP103"]);
             if let Some(target) = reference
                 .strip_prefix('#')
                 .and_then(percent_decode)
