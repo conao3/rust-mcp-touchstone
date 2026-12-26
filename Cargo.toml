@@ -1,0 +1,13 @@
+[package]
+name = "mcp-touchstone"
+version = "0.1.0"
+edition = "2024"
+description = "Strict MCP conformance verifier, checking proxy, and cross-LLM tool JSON Schema validator"
+license = "Apache-2.0"
+repository = "https://github.com/conao3/rust-mcp-touchstone"
+homepage = "https://github.com/conao3/rust-mcp-touchstone"
+readme = "README.md"
+keywords = ["mcp", "model-context-protocol", "testing", "proxy", "json-schema"]
+categories = ["development-tools::testing", "command-line-utilities"]
+
+[dependencies]
