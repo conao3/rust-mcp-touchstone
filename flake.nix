@@ -42,6 +42,12 @@
             cargoLock = {
               lockFile = ./Cargo.lock;
             };
+            nativeBuildInputs = [pkgs.cmake];
+            dontCargoUseSystemLibs = true;
+            nativeCheckInputs = [pkgs.cacert];
+            preCheck = ''
+              export SSL_CERT_FILE="${pkgs.cacert}/etc/ssl/certs/ca-bundle.crt"
+            '';
             meta = {
               inherit (cargoToml.package) description;
               homepage = cargoToml.package.repository;

@@ -69,7 +69,7 @@ pub fn output(t: &Value, path: &str, r: &mut Report) -> Option<Validator> {
     let schema = t.get("outputSchema")?;
     let path = &format!("{path}.outputSchema");
     r.check(&["MCP033"]);
-    if schema["type"] != "object" || !matches!(jsonschema::meta::try_is_valid(schema), Ok(true)) {
+    if schema["type"] != "object" || jsonschema::meta::validate(schema).is_err() {
         r.error(
             "MCP033",
             path,
@@ -101,7 +101,7 @@ fn schema(root: &Value, path: &str, p: &[Provider], r: &mut Report) {
     if root["type"] != "object" {
         r.error("MCP100", path, "input schema must declare type object");
     }
-    if !matches!(jsonschema::meta::try_is_valid(root), Ok(true)) {
+    if jsonschema::meta::validate(root).is_err() {
         r.error("MCP101", path, "invalid JSON Schema or unsupported dialect");
     }
     let mut walker = Walker {

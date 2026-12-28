@@ -559,7 +559,7 @@ impl Audit {
             self.report.error(
                 "MCP034",
                 path,
-                format!("structuredContent{}: {e}", e.instance_path),
+                format!("structuredContent{}: {e}", e.instance_path()),
             );
         }
         let repeated = result["content"].as_array().is_some_and(|blocks| {
@@ -589,7 +589,7 @@ impl Audit {
                         .error("MCP061", path, "accepted content must be an object");
                 } else if let Some(e) = schema.and_then(|s| s.iter_errors(content).next()) {
                     self.report
-                        .error("MCP061", path, format!("content{}: {e}", e.instance_path));
+                        .error("MCP061", path, format!("content{}: {e}", e.instance_path()));
                 }
             }
             Some("decline" | "cancel") => {
