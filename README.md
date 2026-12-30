@@ -1,8 +1,8 @@
+<p align="center"><img src="docs/assets/banner.png" alt="mcp-touchstone: Strict MCP conformance verifier, checking stdio proxy, and cross-LLM tool JSON Schema validator" width="880"></p>
 <p align="center"><strong>Strict MCP conformance verifier, checking stdio proxy, and cross-LLM tool JSON Schema validator</strong></p>
 <p align="center"><a href="https://github.com/conao3/rust-mcp-touchstone/actions/workflows/ci.yml"><img src="https://github.com/conao3/rust-mcp-touchstone/actions/workflows/ci.yml/badge.svg?branch=master" alt="CI"></a> <a href="LICENSE"><img src="https://img.shields.io/github/license/conao3/rust-mcp-touchstone" alt="License: Apache-2.0"></a> <a href="https://github.com/conao3/rust-mcp-touchstone/stargazers"><img src="https://img.shields.io/github/stars/conao3/rust-mcp-touchstone?style=flat" alt="GitHub stars"></a></p>
 <p align="center"><a href="#quick-start">Quick start</a> | <a href="#commands">Commands</a> | <a href="#capabilities">Capabilities</a> | <a href="#license">License</a></p>
-
-# mcp-touchstone
+<h1>mcp-touchstone</h1>
 
 Model Context Protocol (MCP) servers and clients frequently drift across protocol revisions, violate JSON-RPC 2.0 framing, or publish tool JSON Schemas rejected by downstream LLM providers. `mcp-touchstone` verifies MCP servers and clients strictly across revisions `2024-11-05`, `2025-03-26`, and `2025-06-18`. It also provides a checking stdio proxy for live sessions and a standalone validator for tool JSON Schemas.
 
